@@ -1,1 +1,261 @@
+name: Build Win7 PrismML llama.cpp (W-2245 + RTX A4000 sm_86)
 
+# ============================================================================
+# 线路E：PrismML llama.cpp fork（三值量化 PTQ1_0/PQ2_0 专用），CUDA 11.8 + sm_86
+#
+# 目的：在 Win7 + A4000 上跑 Ternary-Bonsai-2-27B 等三值模型。
+#   上游 llama.cpp / Ollama / LM Studio 加载不了三值 GGUF（failed to load / 乱码），
+#   必须用 PrismML fork 的专用 kernel。
+#
+# 为什么能用 CUDA 11.8 在 Win7 上编（区别于 loop 模型/Strata 的死路）：
+#   - fork 的 ggml-cuda/CMakeLists.txt 保留 CUDA 11.x 路径：
+#       if (CUDAToolkit_VERSION VERSION_LESS "13")
+#         list(APPEND CMAKE_CUDA_ARCHITECTURES 50-virtual 61-virtual 70-virtual)
+#       endif()
+#     sm_86 = compute 8.6，CUDA 11.1+ 即支持；三值内核(mmvq-ptq1_0.cuh)用
+#     标准 C++ 模板 + sm_86 调优 + 其他架构基线回退，无 CUDA 12 专属指令硬门槛。
+#   - C++17（非 C++20），VS2019/v142 工具链可复用。
+#   - 产物 CUDA DLL 仍是 cudart64_110 系（CUDA 11.x 同名），Win7 + 472.12 兼容。
+#
+# 相对线路D(v1.0.0) 的差异：
+#   1. 源码改为 PrismML-Eng/llama.cpp，tag 默认 prism-b10709-9a9394a
+#      （社区 Windows 部署教程广泛验证的稳定版；可用 workflow_dispatch 改 tag）
+#   2. Win7 补丁改为内容替换式 Python 脚本（win7-prism-patch.py），不依赖行号，
+#      因为 fork 的 cpp-httplib 是 0x003501（v1.0.0 是 0x004200），行号不同。
+#   3. 增加三值内核存在性校验，防止 clone 到不含 PTQ/PQ2 的版本。
+#   4. artifact 名带 prism，避免与线路D混淆。
+#
+# 免费构建机：GitHub Actions windows-2022 runner
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      prism_tag:
+        description: 'PrismML fork 的 release tag（留空=默认 prism-b10709-9a9394a）'
+        required: false
+        type: string
+        default: 'prism-b10709-9a9394a'
+  push:
+    branches: [ main, master ]
+
+env:
+  PRISM_TAG: ${{ inputs.prism_tag || 'prism-b10709-9a9394a' }}
+  SRC_DIR: llama-prism
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cpu, cuda]   # cpu = 纯CPU保底；cuda = A4000 sm_86 GPU版
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Install VS2019 BuildTools (v142 C++ workload)
+        shell: pwsh
+        run: |
+          choco install visualstudio2019buildtools `
+            --package-parameters "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart" `
+            -y --no-progress --limit-output
+          Write-Host "VS2019 BuildTools installed."
+
+      - name: Setup VS2019 x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          vsversion: '2019'
+          arch: x64
+
+      - name: Show CMake version
+        shell: pwsh
+        run: cmake --version
+
+      - name: Ensure Python (for content-based Win7 patch)
+        shell: pwsh
+        run: |
+          $py = (Get-Command python -ErrorAction SilentlyContinue)
+          if (-not $py) { choco install python -y --no-progress --limit-output }
+          python --version
+
+      - name: Ensure Ninja (CUDA job only)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress --limit-output
+          }
+          ninja --version
+
+      # CUDA 11.8.0：sm_86 原生支持。
+      # thrust_11.8 必装：CUDART>=11.7 时 llama.cpp 自动 define GGML_CUDA_USE_CUB，
+      # argsort.cu/cumsum.cu 会 #include <cub/cub.cuh>；漏装报 C1083（线路D踩过）。
+      - name: Install CUDA 11.8.0 (CUDA job only)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://developer.download.nvidia.com/compute/cuda/11.8.0/network_installers/cuda_11.8.0_windows_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cuda1180.exe" -UseBasicParsing
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP\cuda1180.exe" `
+               -ArgumentList '-s','nvcc_11.8','cudart_11.8','thrust_11.8','cublas_11.8','cublas_dev_11.8','visual_studio_integration_11.8' `
+               -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 11.8.0 install failed, exit=$($p.ExitCode)" }
+          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+          "$cudaBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$cudaBin\nvcc.exe" -V
+
+          # 前置校验：CUB 头文件缺失时立即失败，避免编译到一半才报 C1083。
+          $cubHeader = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\include\cub\cub.cuh"
+          if (-not (Test-Path $cubHeader)) {
+            throw "CUDA CUB header missing: $cubHeader. thrust_11.8 component was not installed correctly."
+          }
+          Write-Host "CUDA CUB header present: $cubHeader"
+
+          # 网络安装器常漏装 CUDA 的 VS 集成文件 -> CMake 报 "No CUDA toolset found"。
+          # 本 job 用 Ninja 绕开 MSBuild 集成，复制过去作为兜底。
+          $vsIntSrc = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\extras\visual_studio_integration\MSBuildExtensions"
+          $vsIntDst = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\MSBuild\Microsoft\VC\v160\BuildCustomizations"
+          if (Test-Path $vsIntSrc) {
+            New-Item -ItemType Directory -Force -Path $vsIntDst | Out-Null
+            Copy-Item "$vsIntSrc\*.props","$vsIntSrc\*.targets","$vsIntSrc\*.xml" $vsIntDst -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Warning "VS integration source not found: $vsIntSrc"
+          }
+
+      - name: Clone PrismML llama.cpp fork
+        shell: pwsh
+        run: |
+          $tag = "${{ env.PRISM_TAG }}"
+          Write-Host "Cloning PrismML-Eng/llama.cpp tag=$tag"
+          git clone --depth 1 --branch "$tag" https://github.com/PrismML-Eng/llama.cpp.git "$env:SRC_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "git clone PrismML tag $tag failed" }
+          Push-Location "$env:SRC_DIR"
+          $head = git rev-parse --short HEAD
+          Pop-Location
+          "PRISM_COMMIT=$head" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "PrismML HEAD=$head"
+
+      # 校验三值内核存在（防止 tag 不含 PTQ1_0/PQ2_0 支持）
+      - name: Verify ternary kernels present
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $need = @(
+            "$env:SRC_DIR\ggml\src\ggml-cuda\mmvq-ptq1_0.cuh",
+            "$env:SRC_DIR\ggml\src\ggml-cuda\mmq-pq2-j128.cuh",
+            "$env:SRC_DIR\ggml\src\ggml-cuda\template-instances\mmq-instance-ptq1_0.cu"
+          )
+          foreach ($f in $need) {
+            if (-not (Test-Path $f)) { throw "Ternary kernel missing: $f (wrong tag?)" }
+          }
+          Write-Host "Ternary kernels (PTQ1_0 / PQ2_0) present - OK."
+
+      # 内容替换式 Win7 补丁：不依赖行号，跨 cpp-httplib 版本可用。
+      - name: Apply Win7 compat patch (content-based, self-check)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python win7-prism-patch.py "$env:SRC_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "Win7 content patch failed" }
+
+      # ---------- CPU: AVX2 基线 ----------
+      - name: Configure & build (CPU, AVX2 baseline)
+        if: matrix.variant == 'cpu'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S "$env:SRC_DIR" -B build-cpu -C w2245-cache.cmake -G "Visual Studio 16 2019" -A x64 `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF `
+            -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (cpu) failed" }
+          $cache = Get-Content build-cpu\CMakeCache.txt -Raw
+          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF")) {
+            if (-not $cache.Contains($need)) { throw "CPU SIMD baseline NOT applied: missing '$need'." }
+          }
+          Write-Host "CPU SIMD baseline OK: AVX2 + FMA + BMI2, AVX512 off (W-2245-safe)."
+          cmake --build build-cpu --config Release --parallel 8 --target llama-server llama-cli
+          if ($LASTEXITCODE -ne 0) { throw "cmake build (cpu) failed" }
+
+      # ---------- CUDA: sm_86 ----------
+      - name: Configure & build (CUDA, sm_86 for A4000, Ninja)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+          $env:PATH = "$cudaBin;$env:PATH"
+          # 显式 Release：Ninja 单配置下不设会落 Debug（/Od /RTC1），慢数倍且触发 constexpr 坑。
+          cmake -S "$env:SRC_DIR" -B build-cuda -C w2245-cache.cmake -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 `
+            -DCMAKE_CUDA_COMPILER="$cudaBin\nvcc.exe" `
+            -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF `
+            -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (cuda) failed" }
+          $cache = Get-Content build-cuda\CMakeCache.txt -Raw
+          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF")) {
+            if (-not $cache.Contains($need)) { throw "CUDA SIMD baseline NOT applied: missing '$need'." }
+          }
+          if (-not $cache.Contains("CMAKE_BUILD_TYPE:STRING=Release")) { throw "CUDA build type is not Release - would ship a slow Debug binary." }
+          Write-Host "CUDA SIMD baseline OK: AVX2+FMA+BMI2, AVX512 off. Build type: Release."
+          # 免费 runner 7GB RAM，fattn 量化模板 --parallel 8 会 OOM；降到 2。
+          Write-Host "=== Free RAM (MB) before CUDA build ==="
+          (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory
+          cmake --build build-cuda --parallel 2 --target llama-server llama-cli
+          if ($LASTEXITCODE -ne 0) { throw "cmake build (cuda) failed" }
+
+      # ---------- 门禁 ----------
+      - name: Win7 compatibility gate (import-audit.ps1)
+        shell: pwsh
+        id: audit
+        continue-on-error: true
+        run: |
+          $exe = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\bin\llama-server.exe' } else { 'build-cpu\bin\Release\llama-server.exe' }
+          if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
+          . .\import-audit.ps1 -Path $exe
+
+      # ---------- 打包 ----------
+      - name: Stage deployables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\bin' } else { 'build-cpu\bin\Release' }
+          if (-not (Test-Path "$src\llama-server.exe")) { throw "llama-server.exe not found at $src" }
+          New-Item -ItemType Directory -Force -Path deploy | Out-Null
+          Copy-Item "$src\llama-server.exe" deploy\
+          Copy-Item "$src\llama-cli.exe" deploy\
+          if ('${{ matrix.variant }}' -eq 'cuda') {
+            $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+            foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+              if (Test-Path "$cudaBin\$dll") { Copy-Item "$cudaBin\$dll" deploy\ }
+              else { Write-Warning "Missing CUDA DLL: $dll" }
+            }
+          }
+          # 记录版本信息，便于实机核对
+          "$env:PRISM_TAG @ $env:PRISM_COMMIT" | Out-File -FilePath deploy\VERSION.txt -Encoding ascii
+          $audit = if ('${{ steps.audit.outcome }}' -eq 'success') { 'PASS' } else { 'AUDIT_FAIL' }
+          "audit=$audit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-ChildItem deploy | Format-Table Name,Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-prism-a4000-win7-${{ matrix.variant }}-${{ env.audit }}
+          path: deploy\*
+          if-no-files-found: error
+          retention-days: 90

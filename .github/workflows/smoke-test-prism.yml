@@ -1,0 +1,130 @@
+name: Smoke Test PrismML llama.cpp (W-2245 + A4000, PASS artifacts)
+
+# ============================================================================
+# 作用：对 build-a4000-prism.yml 产出的 PASS artifact 做云端冒烟测试。
+#
+# 能测（runner 无 GPU）：
+#   1. CPU 版 exe 能启动 --version（验证静态链接、无 Win8+ API 加载失败）
+#   2. CUDA 版静态验证：3 个 CUDA 11 DLL 齐全 + 导入表无 Win8+ API
+#   3. CPU 版加载小模型起服务 /v1/models 通
+#
+# 测不了（必须 Win7+A4000 实机）：
+#   - -ngl 99 真实 offload / 显存 / 吞吐
+#   - 三值模型 PTQ1_0/PQ2_0 的真实加载与工具调用质量
+#     （冒烟用普通 0.5B 模型，因为三值 5.95GB 不适合放 runner）
+#
+# 触发：workflow_dispatch（可填 run_id 指定某次构建，留空=最近成功构建）
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '构建 run 的 ID（可选，留空=自动找最近成功构建）'
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout (for import-audit script)
+        uses: actions/checkout@v4
+
+      - name: Download CPU PASS artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-a4000-prism.yml
+          workflow_conclusion: success
+          name: llama-prism-a4000-win7-cpu-PASS
+          path: artifacts/cpu
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      - name: Download CUDA PASS artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-a4000-prism.yml
+          workflow_conclusion: success
+          name: llama-prism-a4000-win7-cuda-PASS
+          path: artifacts/cuda
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      - name: Show build version provenance
+        shell: pwsh
+        run: |
+          Get-Content artifacts\cpu\VERSION.txt -ErrorAction SilentlyContinue
+          Get-Content artifacts\cuda\VERSION.txt -ErrorAction SilentlyContinue
+
+      # CUDA 版只做静态验证（runner 无 GPU/驱动，CUDA exe --version 会初始化失败退出）
+      - name: Verify CUDA exe + DLL integrity (static)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gpu = ".\artifacts\cuda\llama-server.exe"
+          if (-not (Test-Path $gpu)) { throw "MISSING CUDA EXE: $gpu" }
+          $size = (Get-Item $gpu).Length
+          Write-Host "CUDA llama-server.exe size = $size bytes"
+          if ($size -lt 100000) { throw "CUDA exe too small - likely a stub or corrupt." }
+          foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+            $p = ".\artifacts\cuda\$dll"
+            if (-not (Test-Path $p)) { throw "MISSING CUDA DLL: $dll" }
+            Write-Host "  OK: $dll ($((Get-Item $p).Length) bytes)"
+          }
+          . .\import-audit.ps1 -Path $gpu
+          Write-Host "CUDA static verification PASS."
+
+      # CPU 版动态验证：--version + 小模型起服务
+      - name: Verify CPU exe --version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cpu = ".\artifacts\cpu\llama-server.exe"
+          if (-not (Test-Path $cpu)) { throw "MISSING CPU EXE: $cpu" }
+          & $cpu --version
+          if ($LASTEXITCODE -ne 0) { throw "CPU llama-server --version failed" }
+
+      - name: Download small test model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'Qwen/Qwen2.5-0.5B-Instruct-GGUF'
+          $file = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+          Invoke-WebRequest -Uri "https://huggingface.co/$repo/resolve/main/$file" `
+            -OutFile "$file" -UseBasicParsing
+          Write-Host "Test model size = $((Get-Item $file).Length) bytes"
+
+      - name: Start CPU server and probe /v1/models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+          $proc = Start-Process -FilePath ".\artifacts\cpu\llama-server.exe" `
+            -ArgumentList '-m', $file, '--alias', 'smoke', '-c', '2048', '--port', '8099' `
+            -PassThru -WindowStyle Hidden
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 2
+              try {
+                $r = Invoke-RestMethod -Uri "http://127.0.0.1:8099/v1/models" -TimeoutSec 3
+                if ($r.data -and $r.data.Count -gt 0) {
+                  Write-Host "MODELS_OK id=$($r.data[0].id)"
+                  $ok = $true
+                  break
+                }
+              } catch { }
+            }
+            if (-not $ok) { throw "CPU server /v1/models never came up" }
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
