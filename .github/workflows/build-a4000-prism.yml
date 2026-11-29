@@ -18,12 +18,19 @@ name: Build Win7 PrismML llama.cpp (W-2245 + RTX A4000 sm_86)
 #   - 产物 CUDA DLL 仍是 cudart64_110 系（CUDA 11.x 同名），Win7 + 472.12 兼容。
 #
 # 相对线路D(v1.0.0) 的差异：
-#   1. 源码改为 PrismML-Eng/llama.cpp，tag 默认 prism-b10709-9a9394a
-#      （社区 Windows 部署教程广泛验证的稳定版；可用 workflow_dispatch 改 tag）
+#   1. 源码改为 PrismML-Eng/llama.cpp，tag 默认 prism-b12220-41c86f7
+#      （含完整 PTQ1_0/PQ2_0 三值内核；b10709 及以下只有早期 q1 内核，
+#       缺 mmvq-ptq1_0.cuh/mmq-pq2-j128.cuh，会导致三值内核校验失败）。
 #   2. Win7 补丁改为内容替换式 Python 脚本（win7-prism-patch.py），不依赖行号，
-#      因为 fork 的 cpp-httplib 是 0x003501（v1.0.0 是 0x004200），行号不同。
+#      因为 fork 的 cpp-httplib 是 0x003e00（v1.0.0 是 0x004200），行号不同。
+#      已核实 b12220 的三处 Win8 API 文本与补丁规则逐字一致。
 #   3. 增加三值内核存在性校验，防止 clone 到不含 PTQ/PQ2 的版本。
 #   4. artifact 名带 prism，避免与线路D混淆。
+#
+# 2026-11-29 修复：默认 tag 从 b10709 升到 b12220。
+#   b12220 已验证保留 CUDA 11.x 路径（CMakeLists: CUDAToolkit_VERSION < 13 时
+#   追加 50-virtual/61-virtual/70-virtual，且默认 86-real），CUDA 11.8 + sm_86 可用；
+#   Win7 内容补丁三处 API + httplib.h 版本守卫文本均逐字匹配。
 #
 # 免费构建机：GitHub Actions windows-2022 runner
 # ============================================================================
@@ -32,15 +39,15 @@ on:
   workflow_dispatch:
     inputs:
       prism_tag:
-        description: 'PrismML fork 的 release tag（留空=默认 prism-b10709-9a9394a）'
+        description: 'PrismML fork 的 release tag（留空=默认 prism-b12220-41c86f7；需含完整三值内核）'
         required: false
         type: string
-        default: 'prism-b10709-9a9394a'
+        default: 'prism-b12220-41c86f7'
   push:
     branches: [ main, master ]
 
 env:
-  PRISM_TAG: ${{ inputs.prism_tag || 'prism-b10709-9a9394a' }}
+  PRISM_TAG: ${{ inputs.prism_tag || 'prism-b12220-41c86f7' }}
   SRC_DIR: llama-prism
 
 jobs:
@@ -141,17 +148,28 @@ jobs:
           Write-Host "PrismML HEAD=$head"
 
       # 校验三值内核存在（防止 tag 不含 PTQ1_0/PQ2_0 支持）
+      # b10709 及更早只有早期 q1 内核，缺 mmvq-ptq1_0.cuh/mmq-pq2-j128.cuh，
+      # 会在这一步失败；b12220+ 三个文件齐全。
       - name: Verify ternary kernels present
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host "=== ternary kernel files found in clone ==="
+          Get-ChildItem "$env:SRC_DIR\ggml\src\ggml-cuda" -Filter "*ptq*" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ("  " + $_.Name) }
+          Get-ChildItem "$env:SRC_DIR\ggml\src\ggml-cuda" -Filter "*pq2*" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ("  " + $_.Name) }
           $need = @(
             "$env:SRC_DIR\ggml\src\ggml-cuda\mmvq-ptq1_0.cuh",
             "$env:SRC_DIR\ggml\src\ggml-cuda\mmq-pq2-j128.cuh",
             "$env:SRC_DIR\ggml\src\ggml-cuda\template-instances\mmq-instance-ptq1_0.cu"
           )
+          $missing = @()
           foreach ($f in $need) {
-            if (-not (Test-Path $f)) { throw "Ternary kernel missing: $f (wrong tag?)" }
+            if (-not (Test-Path $f)) { $missing += $f }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Host "Ternary kernel files MISSING:"
+            $missing | ForEach-Object { Write-Host ("  " + $_) }
+            throw "Wrong tag '$env:PRISM_TAG': incomplete ternary kernels. Use prism-b12220-41c86f7 or newer."
           }
           Write-Host "Ternary kernels (PTQ1_0 / PQ2_0) present - OK."
 
