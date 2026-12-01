@@ -292,6 +292,43 @@ jobs:
           "audit=$audit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem deploy | Format-Table Name,Length
 
+      # ---------- 写入 exe 版本资源（厂商/版本/描述） ----------
+      # 中文用 base64 传入，规避 YAML/控制台编码歧义；rcedit 只改 PE 资源段(.rsrc)，
+      # 不碰 import table，故不影响上面 Win7 硬门禁的结论。放在门禁之后执行。
+      - name: Stamp exe version info (rcedit v2.0.0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function From-B64([string]$b64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) }
+          $company   = From-B64 'bGxhbWEuYXBw'
+          $desc      = From-B64 'V2luN+mAgumFjeS/ruaUueWSjOaehOW7ujIwMjYtMTFCeeaxn+aZk+ejig=='
+          $product   = From-B64 'bGxhbWEuY3BwIFdpbjcg6YCC6YWN54mI'
+          $copyright = From-B64 'Q29weXJpZ2h0IChjKSAyMDI2IGxsYW1hLmFwcA=='
+          $ver = '1.0.0.0'
+
+          $rcedit = "$env:RUNNER_TEMP\rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit -UseBasicParsing
+          if (-not (Test-Path $rcedit)) { throw "rcedit download failed" }
+
+          foreach ($exe in @('llama-server.exe','llama-cli.exe')) {
+            $path = "deploy\$exe"
+            if (-not (Test-Path $path)) { continue }
+            & $rcedit $path `
+              --set-version-string "CompanyName" $company `
+              --set-version-string "FileDescription" $desc `
+              --set-version-string "ProductName" $product `
+              --set-version-string "LegalCopyright" $copyright `
+              --set-version-string "FileVersion" $ver `
+              --set-version-string "ProductVersion" $ver `
+              --set-file-version $ver `
+              --set-product-version $ver
+            if ($LASTEXITCODE -ne 0) { throw "rcedit failed on $exe" }
+            Write-Host "Stamped version info on $exe"
+          }
+          # 回读验证：Get-Item.VersionInfo 读的是 PE 资源，确认中文写入正确
+          $vi = (Get-Item 'deploy\llama-server.exe').VersionInfo
+          Write-Host ("VERIFY CompanyName={0} | FileDescription={1} | FileVersion={2}" -f $vi.CompanyName, $vi.FileDescription, $vi.FileVersion)
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
