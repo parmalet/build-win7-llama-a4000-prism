@@ -104,8 +104,15 @@ if (-not $targets -or $targets.Count -eq 0) { throw "No exe/dll found under: $Pa
 
 $failTotal = 0
 foreach ($t in $targets) {
-  $out = & $dumpbin //imports $t.FullName 2>$null
+  # -imports 用文档明确的 dash 前缀（原 //imports 双斜杠非标准，dumpbin 未必识别）
+  $out = & $dumpbin -imports $t.FullName 2>$null
   $text = $out -join "`n"
+  # 防静默假 PASS：dumpbin 无输出（参数不被识别/调用失败）时必须报错，不能走 PASS 分支
+  if ([string]::IsNullOrWhiteSpace($text) -or $text -notmatch "\.dll") {
+    Write-Host "[ERROR] dumpbin -imports returned no parseable output for $($t.Name)" -ForegroundColor Red
+    Write-Host "        raw output length: $($out.Count) lines (dumpbin failed or option not recognized?)" -ForegroundColor Red
+    exit 1
+  }
   $dlls = [regex]::Matches($text, "[A-Za-z0-9_\-]+\.dll") |
           ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique
   $unknownDlls = @($dlls | Where-Object { $okDlls -notcontains $_ })
