@@ -33,6 +33,15 @@ name: Build Win7 PrismML llama.cpp (W-2245 + RTX A4000 sm_86)
 #   Win7 内容补丁三处 API + httplib.h 版本守卫文本均逐字匹配。
 #
 # 免费构建机：GitHub Actions windows-2022 runner
+#
+# 2026-12-01 根治 Win7 API Set 断裂（api-ms-win-core-libraryloader-l1-2-0 缺失）：
+#   现象：Prism exe 在 Win7 启动弹"丢失 api-ms-win-core-libraryloader-l1-2-0.dll"
+#         （stock CPU 版正常，Prism 全挂；stock 是旧 SDK 时期构建的）。
+#   根因：v142 + 新 SDK(26100/22621) 默认链接 mincore.lib，把基础 API 重定向到
+#         l1-2-0 API Set 契约；Win7 的 ApiSetSchema 只有 l1-1-0，无法解析。
+#         _WIN32_WINNT=0x0601 只影响头文件，管不到 import lib 层，故此前无效。
+#   三处修复：(1) SDK 锁 10.0.17763.0；(2) /NODEFAULTLIB:mincore.lib；
+#             (3) import-audit 加 l1-2-0 检测并改为硬门禁。
 # ============================================================================
 
 on:
@@ -71,11 +80,18 @@ jobs:
             -y --no-progress --limit-output
           Write-Host "VS2019 BuildTools installed."
 
-      - name: Setup VS2019 x64 developer environment
+      # ===== Win7 根治关键 1/3：锁定 SDK 到 10.0.17763.0 =====
+      # runner 镜像滚动更新会把默认 SDK 升到 26100/22621。v142 + 新 SDK 默认链接
+      # mincore.lib，把 GetCommandLineW/GetCurrentDirectoryW 等基础 API 重定向到
+      # api-ms-win-core-*-l1-2-0（Win8+ 契约），Win7 的 ApiSetSchema 只有 l1-1-0，
+      # 启动即弹"缺少 api-ms-win-core-libraryloader-l1-2-0.dll"。
+      # 17763 是 runner 预装的最老 SDK，对 Win7 兼容最好。
+      - name: Setup VS2019 x64 developer environment (SDK pinned 10.0.17763.0 for Win7)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           vsversion: '2019'
           arch: x64
+          sdk: '10.0.17763.0'
 
       - name: Show CMake version
         shell: pwsh
@@ -188,6 +204,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cmake -S "$env:SRC_DIR" -B build-cpu -C w2245-cache.cmake -G "Visual Studio 16 2019" -A x64 `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
             -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF `
             -DLLAMA_CURL=OFF `
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
@@ -214,6 +232,8 @@ jobs:
           # 显式 Release：Ninja 单配置下不设会落 Debug（/Od /RTC1），慢数倍且触发 constexpr 坑。
           cmake -S "$env:SRC_DIR" -B build-cuda -C w2245-cache.cmake -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
             -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 `
             -DCMAKE_CUDA_COMPILER="$cudaBin\nvcc.exe" `
@@ -238,10 +258,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cmake build (cuda) failed" }
 
       # ---------- 门禁 ----------
-      - name: Win7 compatibility gate (import-audit.ps1)
+      # ===== Win7 根治关键 3/3：硬门禁 =====
+      # 发现 Win8+ API 或 l1-2-0+ API Set 契约直接 fail 构建，
+      # 杜绝"构建成功但 Win7 实机挂"再次发生。
+      - name: Win7 compatibility gate (import-audit.ps1, HARD)
         shell: pwsh
         id: audit
-        continue-on-error: true
         run: |
           $exe = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\bin\llama-server.exe' } else { 'build-cpu\bin\Release\llama-server.exe' }
           if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
