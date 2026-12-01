@@ -4,9 +4,15 @@
   "will this binary start on Windows 7".
 
 .DESCRIPTION
-  Runs dumpbin /imports on the given file(s) and matches every imported
-  function against a blacklist of Win8+/Win10-only APIs. Any hit means the
-  Windows 7 loader will fail (procedure entry point popup / silent exit).
+  Runs dumpbin /imports on the given file(s) and checks TWO things:
+    (1) imported FUNCTION names against a Win8+/Win10-only API blacklist;
+    (2) imported API-SET CONTRACT DLLs: api-ms-win-*-l1-2-x / l1-3-x / l2-x-y
+        etc. are Win8+ contracts that Windows 7's ApiSetSchema (l1-1-0 only)
+        cannot resolve -> loader pops "missing api-ms-win-*-l1-2-0.dll".
+
+  This second check is the one that catches the v142 + new-SDK mincore.lib
+  breakage (api-ms-win-core-libraryloader-l1-2-0, -sysinfo-l1-2-1, etc.),
+  which a pure function blacklist misses.
 
   Requirements: Visual Studio (dumpbin.exe). The script locates dumpbin via
   vswhere or common BuildTools paths; override with -DumpbinPath.
@@ -43,6 +49,14 @@ $blacklist = @(
   "AppPolicyGetThreadInitializationType", "AppPolicyGetProcessTerminationMethod"
 )
 $blRegex = ($blacklist | ForEach-Object { [regex]::Escape($_) }) -join "|"
+
+# ---- Win8+ API Set contracts (Win7 only resolves l1-1-0) ----
+# api-ms-win-<contract>-l1-1-0.dll  = OK on Win7
+# api-ms-win-<contract>-l1-2-x.dll  = Win8+  -> FAIL on Win7
+# api-ms-win-<contract>-l1-3-x.dll  = Win8.1+ -> FAIL on Win7
+# api-ms-win-<contract>-l2-x-y.dll  = Win8+  -> FAIL on Win7
+# Note: contract names use letters/digits/hyphen, e.g. "core-libraryloader".
+$apiSetBadRegex = 'api-ms-win-[a-z0-9-]+-l1-[2-9]-[0-9]+\.dll|api-ms-win-[a-z0-9-]+-l[2-9]-[0-9]+-[0-9]+\.dll'
 
 # Known-good import DLLs for a Win7-clean binary (system + our runtime deps)
 # CUDA runtime DLLs are shipped with our artifact; cuda.dll/nvcuda.dll come from
@@ -97,11 +111,20 @@ foreach ($t in $targets) {
   $unknownDlls = @($dlls | Where-Object { $okDlls -notcontains $_ })
   $hits = [regex]::Matches($text, "(?i)\b($blRegex)\b") |
           ForEach-Object { $_.Value } | Sort-Object -Unique
+  # Win8+ API Set contracts (the mincore.lib / new-SDK breakage)
+  $apiSetHits = [regex]::Matches($text, "(?i)($apiSetBadRegex)") |
+          ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique
 
-  if ($hits.Count -gt 0) {
+  if ($hits.Count -gt 0 -or $apiSetHits.Count -gt 0) {
     $failTotal++
     Write-Host ("[FAIL] {0}" -f $t.Name) -ForegroundColor Red
-    Write-Host ("   Win8+ imports: {0}" -f ($hits -join ", ")) -ForegroundColor Red
+    if ($hits.Count -gt 0) {
+      Write-Host ("   Win8+ imports: {0}" -f ($hits -join ", ")) -ForegroundColor Red
+    }
+    if ($apiSetHits.Count -gt 0) {
+      Write-Host ("   Win8+ API Set contracts (Win7 can't resolve): {0}" -f ($apiSetHits -join ", ")) -ForegroundColor Red
+      Write-Host ("   -> v142 + new SDK linked mincore.lib. Pin SDK 10.0.17763.0 + /NODEFAULTLIB:mincore.lib" -ForegroundColor Yellow)
+    }
     if ($unknownDlls.Count -gt 0) {
       Write-Host ("   Unrecognized DLL imports (review): {0}" -f ($unknownDlls -join ", ")) -ForegroundColor Yellow
     }
@@ -114,9 +137,9 @@ foreach ($t in $targets) {
 }
 
 if ($failTotal -gt 0) {
-  Write-Host "`nRESULT: FAIL - $failTotal file(s) import Win8+ APIs; they will NOT start on Windows 7." -ForegroundColor Red
+  Write-Host "`nRESULT: FAIL - $failTotal file(s) import Win8+ APIs/contracts; they will NOT start on Windows 7." -ForegroundColor Red
   exit 1
 } else {
-  Write-Host "`nRESULT: PASS - no Win8+ API imports detected." -ForegroundColor Green
+  Write-Host "`nRESULT: PASS - no Win8+ API imports or API Set contracts detected." -ForegroundColor Green
   exit 0
 }

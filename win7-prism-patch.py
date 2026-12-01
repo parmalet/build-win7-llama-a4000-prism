@@ -4,9 +4,10 @@
 Win7 兼容补丁（内容替换式，不依赖行号）—— 用于 PrismML llama.cpp fork。
 
 为什么不用 git apply patch：
-  v1.0.0 的 httplib 是 0x004200，PrismML fork(b10709) 是 0x003501，
-  行号/content 上下文不同，原 patch 会 hunk failed。本脚本按【函数签名文本】
-  精确替换，只要这三个 Win8+ API 调用文本不变（已核实跨版本一致），就能套用。
+  v1.0.0 的 httplib 是 0x004200，PrismML fork(b12220) 是 0x003e00
+  （b10709 曾用 0x003501），行号/content 上下文不同，原 patch 会 hunk failed。
+  本脚本按【函数签名文本】精确替换，只要这三个 Win8+ API 调用文本不变
+  （已在 b12220 逐字核对一致），就能套用。
 
 替换内容：
   1. httplib.cpp: CreateFile2            -> CreateFileW
