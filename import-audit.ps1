@@ -123,7 +123,7 @@ foreach ($t in $targets) {
     }
     if ($apiSetHits.Count -gt 0) {
       Write-Host ("   Win8+ API Set contracts (Win7 can't resolve): {0}" -f ($apiSetHits -join ", ")) -ForegroundColor Red
-      Write-Host ("   -> v142 + new SDK linked mincore.lib. Pin SDK 10.0.17763.0 + /NODEFAULTLIB:mincore.lib" -ForegroundColor Yellow)
+      Write-Host "   -> v142 + new SDK linked mincore.lib. Pin SDK 10.0.17763.0 + /NODEFAULTLIB:mincore.lib" -ForegroundColor Yellow
     }
     if ($unknownDlls.Count -gt 0) {
       Write-Host ("   Unrecognized DLL imports (review): {0}" -f ($unknownDlls -join ", ")) -ForegroundColor Yellow
