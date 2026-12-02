@@ -42,6 +42,15 @@ name: Build Win7 PrismML llama.cpp (W-2245 + RTX A4000 sm_86)
 #         _WIN32_WINNT=0x0601 只影响头文件，管不到 import lib 层，故此前无效。
 #   三处修复：(1) SDK 锁 10.0.17763.0；(2) /NODEFAULTLIB:mincore.lib；
 #             (3) import-audit 加 l1-2-0 检测并改为硬门禁。
+#
+# 2026-12-02 修复 OpenSSL 依赖（libssl-3-x64.dll / libcrypto-3-x64.dll 缺失）：
+#   现象：Prism exe 在 Win7 加载即静默失败；Dependencies 显示飘红 libssl-3-x64.dll、
+#         libcrypto-3-x64.dll，而 stock 版无此依赖。
+#   根因：本 workflow 此前只设 -DLLAMA_CURL=OFF，漏设 -DLLAMA_OPENSSL=OFF。
+#         llama.cpp v1.0.0 起 LLAMA_OPENSSL 默认 ON，链接 OpenSSL 3.x；
+#         deploy 段只拷 3 个 CUDA DLL，未拷这两个 SSL DLL，Win7 系统也无 OpenSSL 3，
+#         故 exe 加载失败（与 stock/P2200 包的差异就在这里）。
+#   修复：CPU/CUDA 两条 cmake 均加 -DLLAMA_OPENSSL=OFF（离线内网无需 HTTPS）。
 # ============================================================================
 
 on:
@@ -207,7 +216,7 @@ jobs:
             -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
             "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
             -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF `
-            -DLLAMA_CURL=OFF `
+            -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF `
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_SERVER=ON `
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
@@ -239,7 +248,7 @@ jobs:
             -DCMAKE_CUDA_COMPILER="$cudaBin\nvcc.exe" `
             -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" `
             -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF `
-            -DLLAMA_CURL=OFF `
+            -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF `
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_SERVER=ON `
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
