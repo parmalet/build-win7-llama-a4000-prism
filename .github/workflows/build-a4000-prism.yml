@@ -223,7 +223,7 @@ jobs:
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE -ne 0) { throw "cmake configure (cpu) failed" }
           $cache = Get-Content build-cpu\CMakeCache.txt -Raw
-          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF")) {
+          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF")) {
             if (-not $cache.Contains($need)) { throw "CPU SIMD baseline NOT applied: missing '$need'." }
           }
           Write-Host "CPU SIMD baseline OK: AVX2 + FMA + BMI2, AVX512 off (W-2245-safe)."
@@ -255,7 +255,7 @@ jobs:
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE -ne 0) { throw "cmake configure (cuda) failed" }
           $cache = Get-Content build-cuda\CMakeCache.txt -Raw
-          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF")) {
+          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF")) {
             if (-not $cache.Contains($need)) { throw "CUDA SIMD baseline NOT applied: missing '$need'." }
           }
           if (-not $cache.Contains("CMAKE_BUILD_TYPE:STRING=Release")) { throw "CUDA build type is not Release - would ship a slow Debug binary." }
