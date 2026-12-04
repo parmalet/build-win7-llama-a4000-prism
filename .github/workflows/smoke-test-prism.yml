@@ -5,8 +5,12 @@ name: Smoke Test PrismML llama.cpp (W-2245 + A4000, PASS artifacts)
 #
 # 能测（runner 无 GPU）：
 #   1. CPU 版 exe 能启动 --version（验证静态链接、无 Win8+ API 加载失败）
-#   2. CUDA 版静态验证：3 个 CUDA 11 DLL 齐全 + 导入表无 Win8+ API
+#   2. CUDA 版静态验证：3 个 CUDA DLL 齐全 + 同版本族 11.4（方案A 全构建）
+#      + 导入表无 Win8+ API + 构建期审计无 [FAIL]
 #   3. CPU 版加载小模型起服务 /v1/models 通
+#
+# 2026-12-04 方案A：构建线已改为 CUDA 11.4.3 全构建（exe 静态 cudart + 三件套
+#   同为 11.4.3），本冒烟新增"三件套版本族"核对，确认不再是 11.8/11.4 混搭。
 #
 # 测不了（必须 Win7+A4000 实机）：
 #   - -ngl 99 真实 offload / 显存 / 吞吐
@@ -80,6 +84,25 @@ jobs:
             if (-not (Test-Path $p)) { throw "MISSING CUDA DLL: $dll" }
             Write-Host "  OK: $dll ($((Get-Item $p).Length) bytes)"
           }
+          # ---- 方案A 关键判据：三件套同版本族 11.4（杜绝 11.8 静态/11.4 动态混搭）----
+          $verTxt = ".\artifacts\cuda\CUDA-VERSION.txt"
+          if (-not (Test-Path $verTxt)) { throw "CUDA-VERSION.txt missing - not a scheme-A 11.4.3 build?" }
+          $verLine = (Get-Content $verTxt -Raw).Trim()
+          Write-Host "CUDA-VERSION.txt: $verLine"
+          if ($verLine -notmatch '11\.4\.3') { throw "CUDA-VERSION.txt does not declare 11.4.3: $verLine" }
+          foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+            $vi = (Get-Item ".\artifacts\cuda\$dll").VersionInfo
+            $fv = "$($vi.FileMajorPart).$($vi.FileMinorPart)"
+            Write-Host ("  {0}: FileVersion={1} (FileMajor.Minor={2})" -f $dll, $vi.FileVersion, $fv)
+            if ($fv -ne '11.4') { throw "$dll is not CUDA 11.4 family ($fv) - version mixing risk!" }
+          }
+          # 构建期 DLL 门禁审计文本随包交付，检查无 Win8+ 契约 FAIL
+          $dllAudit = ".\artifacts\cuda\CUDA-DLL-AUDIT.txt"
+          if (Test-Path $dllAudit) {
+            $at = Get-Content $dllAudit -Raw
+            if ($at -match '\[FAIL\]') { throw "CUDA-DLL-AUDIT.txt contains [FAIL] - Win8+ contract in bundled DLL." }
+            Write-Host "CUDA-DLL-AUDIT.txt: no [FAIL] - OK."
+          } else { Write-Warning "CUDA-DLL-AUDIT.txt not found in artifact (build-time gate still applies)." }
           . .\import-audit.ps1 -Path $gpu
           Write-Host "CUDA static verification PASS."
 
